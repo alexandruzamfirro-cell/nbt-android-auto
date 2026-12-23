@@ -2868,7 +2868,16 @@ static size_t g_sps_len, g_pps_len;
 static void side_hand_back(const char* why)
 {
     const int ui = ui_lock();
+    if (g_notice_started)
+        notice_out(0);   /* its window and its part of the picture first, while there is a stream */
     display_pause();
+    if (g_notice_started) {   /* the next stream is primed again before the notice stands alone over iDrive */
+        pthread_mutex_lock(&g_box.lock);
+        g_boot_prime = 0;
+        pthread_mutex_unlock(&g_box.lock);
+        g_boot_priming = 0;
+        g_stream_primed = 0;
+    }
     for (int i = 0; i < 3; ++i) {
         if (g_box.pic[i].hw)
             av_frame_unref(g_box.pic[i].hw);
@@ -2915,8 +2924,15 @@ static void side_policy(void)
 
 static void decode(uint8_t* data, size_t size)
 {
-    if (!sv_accept(&g_sv, now_ms(), sv_has_idr(data, size)))
-        return;
+    if (!g_opt.bench) {
+        struct sv_in in;
+        side_inputs(&in);
+        if (!sv_accept(&g_sv, &in, sv_has_idr(data, size))) {
+            if (!g_car.ready && g_dec)
+                decoder_reset();   /* pictures are missing now: a new parser, and no stream from the old one */
+            return;
+        }
+    }
     /* a new parser after a hand-back: the kept SPS and PPS in front (data is g_au, AU_SIZE large) */
     if (!g_dec && g_sps_len && g_pps_len && size + g_sps_len + g_pps_len <= AU_SIZE) {
         memmove(data + g_sps_len + g_pps_len, data, size);

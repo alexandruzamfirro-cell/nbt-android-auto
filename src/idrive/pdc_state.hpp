@@ -41,11 +41,24 @@ inline bool parkDisplayOpening(int macroApp, bool open)
     return open && macroApp == kParkDisplayApp;
 }
 
-// our page got the focus while the parking assistant counts as on: over when the gear is not R (gear -1 = not known
-// yet) and it has been on for kPdcFocusMinMs
-inline bool pdcOverOnOurFocus(bool pdcOn, int gear, long long msSinceOn)
+// A parking camera (rear view, 360) may still run behind our page when the assistant came up over iDrive rather than
+// over the phone's picture, or when a side camera was on while it was active. Then only the car ends it (PDCStatus 2).
+// Rule from PCichowczyc/nbt-aacp (kammelleon-base, pdc_left.cpp, GPL-3.0).
+inline bool parkCameraMayRun(bool fromPhone, bool sideCamera)
 {
-    return pdcOn && gear != kGearReverse && msSinceOn >= kPdcFocusMinMs;
+    return !fromPhone || sideCamera;
+}
+
+inline bool pdcKeepHidden(bool pdcOn, bool parkCamera)
+{
+    return pdcOn && parkCamera;
+}
+
+// our page got the focus while the parking assistant counts as on: over when the gear is not R (gear -1 = not known
+// yet), it has been on for kPdcFocusMinMs and no parking camera may run behind our page
+inline bool pdcOverOnOurFocus(bool pdcOn, int gear, long long msSinceOn, bool parkCamera = false)
+{
+    return !pdcKeepHidden(pdcOn, parkCamera) && pdcOn && gear != kGearReverse && msSinceOn >= kPdcFocusMinMs;
 }
 
 #endif

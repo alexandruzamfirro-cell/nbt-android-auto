@@ -702,6 +702,7 @@ bool g_pdcFromAa=false;       // the parking assistant came up over the Android 
 volatile bool g_pdcBack=false; // the parking assistant went off over Android Auto (TargetPoll: see above)
 long long g_pdcReturnUntil=0;  // after the parking assistant's off: iDrive's return expected until then (logged)
 bool g_pdcActive=false;       // parking assistant on: never hold, picture hidden
+bool g_parkCamera=false;      // while on: a parking camera may run behind our page (pdc_state.hpp)
 // The display coming on (user 2026-12-03): with the car unlocked, the NBT starts with its display off; CarPlay /
 // Android Auto connects and is shown, and when the driver presses START, the display comes on, the picture shows for a
 // second, then iDrive puts its own pages in front. CDS driving.keyPosition (the key / terminal state) and hmi.display
@@ -738,6 +739,7 @@ void pdcOn(const char* why){
     if(!g_pdcActive){
         g_pdcFromAa=access(kHidden,F_OK)!=0||now_ms()-g_aaLeftMs<3000||now_ms()-g_pdcOffMs<3000;
         g_pdcOnMs=now_ms();
+        g_parkCamera=parkCameraMayRun(g_pdcFromAa,access(kCameraFile,F_OK)==0);
         plog(why,g_pdcFromAa?1:0);
     }
     g_pdcActive=true;
@@ -754,7 +756,15 @@ bool onPdc(void*,const bmw::BasicString<unsigned short>& v){
     cdsLog("sensors.PDCStatus",kPdcFile,v);
     char text[160];cdsText(v,text,sizeof(text));
     const int st=carNumber(text);
-    if(st==1)pdcOn("parking assistant on, Android Auto was on screen");
+    static bool seen=false;
+    const bool first=!seen;
+    seen=true;
+    if(st==1){
+        const bool wasOn=g_pdcActive;
+        pdcOn("parking assistant on, Android Auto was on screen");
+        // on already at the start: no parking screen was seen opening, so no parking camera is assumed
+        if(first&&!wasOn&&g_gear!=kGearReverse)g_parkCamera=access(kCameraFile,F_OK)==0;
+    }
     else if(st==2){
         g_pdcActive=false;
         if(g_pdcFromAa){
@@ -1382,7 +1392,11 @@ public:
             }
             // the parking assistant still "on" although iDrive shows our page and the gear is not R (car 2026-12-13:
             // R, N, P and no off came; the picture and the keys stayed blocked until the engine went off): over
-            if(pdcOverOnOurFocus(g_pdcActive,g_gear,now_ms()-g_pdcOnMs)){
+            if(pdcKeepHidden(g_pdcActive,g_parkCamera)){
+                g_pdcFromAa=true;   // PDCStatus 2 brings the picture back
+                plog("parking camera may still run behind our page: picture hidden until the PDC is off",0);
+            }
+            else if(pdcOverOnOurFocus(g_pdcActive,g_gear,now_ms()-g_pdcOnMs,g_parkCamera)){
                 g_pdcActive=false;g_pdcFromAa=false;g_pdcBack=false;g_pdcReturnUntil=0;
                 pdcFile(2);
                 plog("parking assistant: our page has the focus and the gear is not R, taken as off (the car sent no off), gear",g_gear);
@@ -1562,7 +1576,8 @@ void TargetPoll::run() {
     }
     {   // after the parking assistant (see g_pdcFromAa): iDrive comes back into our app by itself, on the hold state
         const long long now=now_ms();
-        if(g_pdcBack){
+        // our page is there already: the parking camera's stream may end after PDCStatus 2, our picture after it
+        if(g_pdcBack&&!(e->holdFocused()&&now-g_pdcOffMs<700)){
             g_pdcBack=false;
             // already back on the hold page (its focus came before the parking assistant's off; with the focus after it,
             // holdFocus shows the picture): the picture again
@@ -2605,6 +2620,7 @@ static void oeHookActivateMacroApplication(void* self,int macroApp,bool open){
             if(!g_side.app){unlink(kLeave);g_driverLeftMs_side=0;}
             // opened from our page, or over the parking screen that had come up over it
             sideview::open(g_side,macroApp,curApp,entry.holdFocused()||(g_pdcActive&&g_oeMacroSavedHold),now_ms());
+            if(g_pdcActive)g_parkCamera=true;
             touch(kCameraFile);   // before iDrive's own call: the picture goes ahead of the camera's stream
             touch(kHidden);
         }
@@ -2642,10 +2658,13 @@ static void oeHookActivateMacroApplication(void* self,int macroApp,bool open){
         const long ctxOff=g_oeSvcCtxOff;
         pthread_mutex_unlock(&g_oeMu);
         if(holdId&&svcObj&&ctxOff>=0){
-            g_pdcActive=false;
-            g_pdcFromAa=false;
-            g_pdcBack=false;
-            g_pdcReturnUntil=0;
+            if(pdcKeepHidden(g_pdcActive,g_parkCamera))g_pdcFromAa=true;   // stays on until PDCStatus 2
+            else{
+                g_pdcActive=false;
+                g_pdcFromAa=false;
+                g_pdcBack=false;
+                g_pdcReturnUntil=0;
+            }
             const unsigned long ctx=svcObj+(unsigned long)ctxOff;
             const unsigned long ctxVt=*(unsigned int*)ctx;
             void* const sm=((void*(*)(unsigned long,int))(*(unsigned int*)(ctxVt+16)))(ctx,10);

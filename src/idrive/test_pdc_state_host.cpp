@@ -18,11 +18,12 @@ struct Car {
     bool early;            // the park display's opening counts (the fix); false = the code before 2026-12-13
     bool focusEnds;        // our focus can end it (the fix)
     bool on;               // the plugin's g_pdcActive
+    bool parkCamera;       // the plugin's g_parkCamera
     long long onMs;
     int gear;
     bool hidden;           // picture hidden / keys not forwarded
     long long hiddenAt;
-    explicit Car(bool fixed) : early(fixed), focusEnds(fixed), on(false), onMs(0), gear(-1), hidden(false), hiddenAt(-1) {}
+    explicit Car(bool fixed) : early(fixed), focusEnds(fixed), on(false), parkCamera(false), onMs(0), gear(-1), hidden(false), hiddenAt(-1) {}
     void hide(long long t) { if (!hidden) { hidden = true; hiddenAt = t; } }
     void pdcOn(long long t) { if (!on) onMs = t; on = true; hide(t); }
     void gearIs(long long t, int g) { if (g >= 0) gear = g; if (g == kGearReverse) hide(t); }   // nbt_decoder: R hides at once
@@ -30,7 +31,7 @@ struct Car {
     void pdc(long long t, int st) { if (st == 1) pdcOn(t); else if (st == 2) on = false; }
     void focus(long long t)
     {
-        if (focusEnds && pdcOverOnOurFocus(on, gear, t - onMs))
+        if (focusEnds && pdcOverOnOurFocus(on, gear, t - onMs, parkCamera))
             on = false;
         if (!on)
             hidden = false;   // holdView: the hidden flag goes unless the parking assistant is on
@@ -113,6 +114,23 @@ int main()
         c.focus(200);
         check(!c.on && !c.hidden, "no parking assistant: focus shows the picture");
     }
+
+    // 360 view, then side camera: a parking camera may run behind our page
+    check(!parkCameraMayRun(true, false), "came up over the phone's picture, no side camera: none assumed");
+    check(parkCameraMayRun(false, false) && parkCameraMayRun(true, true), "came up over iDrive, or with a side camera: may run");
+    for (int overIDrive = 0; overIDrive <= 1; ++overIDrive) {
+        Car c(true);
+        c.gearIs(100, 5);
+        c.pdcOn(1000);
+        c.parkCamera = parkCameraMayRun(overIDrive == 0, overIDrive == 0);   // over the phone: then a side camera
+        c.focus(1000 + kPdcFocusMinMs);
+        c.focus(60000);
+        check(c.on && c.hidden, "PDCStatus 1 long after 2 s: our focus keeps the picture hidden");
+        c.pdc(61000, 2);
+        c.focus(61700);
+        check(!c.on && !c.hidden, "PDCStatus 2: clean restore");
+    }
+    check(!pdcKeepHidden(false, true), "assistant off: nothing kept hidden");
 
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
