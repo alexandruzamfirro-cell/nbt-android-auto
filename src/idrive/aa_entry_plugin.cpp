@@ -26,6 +26,7 @@
 // TextID(unsigned) = ID(id, 0x28) (libCoreFramework.A.so); focusEvent/parentId are known to this HmiMain3D.
 #include "nbt_image_abi.hpp"
 #include "pdc_state.hpp"
+#include "side_view_state.hpp"
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
@@ -726,6 +727,12 @@ long long g_pdcOffMs=-100000; // when it last went off over Android Auto
 long long g_aaLeftMs=-100000; // our page last lost the focus with the picture shown
 long long g_pdcOnMs=0;        // when it last came on
 const char* const kPdcFile="/fs/ram3/nbt-aa-pdc";   // CDS sensors.PDCStatus as text; nbt_decoder reads it every 20 ms
+// side cameras over our page (side_view_state.hpp); nbt_decoder hands its stream back while the file exists
+const char* const kCameraFile="/fs/ram3/nbt-aa-camera";
+sideview::State g_side;
+long long g_driverLeftMs_side=0;   // an iDrive key consumed by the Checker since the camera screen opened
+// nbt_knob writes kLeave for any iDrive hard key, also while our picture is hidden
+bool sideDriverLeft(){return access(kLeave,F_OK)==0||(g_side.app&&g_driverLeftMs_side>=g_side.openedMs);}
 // the parking assistant on (CDS PDCStatus 1, or iDrive opening its display, which can come first: pdc_state.hpp)
 void pdcOn(const char* why){
     if(!g_pdcActive){
@@ -963,6 +970,7 @@ public:
         // each sent the event, 50 ms apart and in the middle of iDrive's page transition; in the log of 2026-11-09 the
         // first ignored event was exactly such a pair. One event per second at most.
         if(g_pdcActive){plog("hold skipped: parking assistant on");touch(kHidden);return;}
+        if(sideview::blocksOurRequests(g_side,sideDriverLeft())){plog("hold skipped: side camera on");touch(kHidden);return;}
         const long long tm=now_ms();
         if(tm-lastHoldMs<1000){plog("hold skipped (one was just sent)");return;}
         lastHoldMs=tm;lastAutoHold=now_s();
@@ -1379,6 +1387,10 @@ public:
                 pdcFile(2);
                 plog("parking assistant: our page has the focus and the gear is not R, taken as off (the car sent no off), gear",g_gear);
             }
+            if(sideview::pageFocused(g_side,now_ms())){
+                unlink(kCameraFile);
+                plog("side camera screen left (our page has the focus): picture shown",0);
+            }
             unlink(kLeave);touch(kRequest);   // the phone for us now (gate-on: it waits for this)
             if(readStatus(&e->running)==kTxtServiceDown)launchService();   // service not running: start it now
             e->holdView(e->running?"hold state: focus, full screen, picture shown":"hold state: focus, full screen, no session (status)");
@@ -1452,6 +1464,7 @@ void csBack(Entry* e,long long now,const char* why) {
 void callScreenStep(Entry* e,long long now,bool running) {
     const bool call=access(kPhoneCallFlag,F_OK)==0;
     const bool focused=e->holdFocused();
+    if(sideview::blocksOurRequests(g_side,sideDriverLeft()))return;   // its MENU would close the camera screen
     if(call&&!g_cs.on){
         if(!running||!telModeOff())return;
         g_cs=CallScreen();
@@ -1724,7 +1737,7 @@ void Checker::run() {
     pending=false;
     if(!e||e->stopping||!e->app||e->holdFocused())return;    // BACK only climbed one hold level: nothing to do
     readStatus(&e->running);
-    if(unlink(kLeave)==0){plog("check: leave key");g_driverLeftMs=now_ms();touch(kHidden);e->showUntilMs=0;e->showRetryAtMs=0;return;}
+    if(unlink(kLeave)==0){plog("check: leave key");g_driverLeftMs_side=now_ms();g_driverLeftMs=now_ms();touch(kHidden);e->showUntilMs=0;e->showRetryAtMs=0;return;}
     if(e->running&&now_ms()<e->showUntilMs){
         const long long wait=1000-(now_ms()-e->lastHoldMs);       // hold() sends at most one event per second
         if(wait>0){e->check((unsigned)wait+50);plog("check: focus taken after a show request, hold in ms",(int)wait);return;}
@@ -2557,12 +2570,46 @@ static void oeHookOnConn1Thunk(void* selfConn){
 // Note: on close (open == false), CMacroKeysController already verifies PDC is active (curApp == 10 or state 0x8cab)
 // before calling activateMacroApplication, and curApp is not always 10 when state 0x8cab is active, so we do NOT gate
 // close on inMacro.
+static void oeSwitchToHold();
+// CMacroKeysController::onSideViewStatus after its getActiveApplication() question: add $0x10,%esp; cmp $0xb,%eax;
+// jne "already closed" (HMI build analysed by PCichowczyc; on another build the bytes do not match and nothing changes)
+static const unsigned char kAsksSideClose[]={0x83,0xc4,0x10,0x83,0xf8,0x0b,0x0f,0x85,0x0c,0x01,0x00,0x00};
+static int oeHookGetActiveApp(void* self){
+    const int app=((int(*)(void*))g_oeOrigGetActiveApp)(self);
+    if(g_side.app!=sideview::kSideApp)return app;
+    if(memcmp(__builtin_return_address(0),kAsksSideClose,sizeof kAsksSideClose)!=0)return app;
+    const int answer=sideview::activeAppFor(g_side,app,sideDriverLeft());
+    plog("side cameras: iDrive asks before closing them, its active app",app);
+    return answer;
+}
 static void oeHookActivateMacroApplication(void* self,int macroApp,bool open){
     const int curApp=g_oeOrigGetActiveApp?((int(*)(void*))g_oeOrigGetActiveApp)(self):-1;
     const bool inMacro=(curApp==10||curApp==11||curApp==12);
+    if(!open&&sideview::isCameraApp(macroApp)){
+        const sideview::Close c=sideview::close(g_side,macroApp,curApp,entry.holdFocused(),
+                                                access(kCameraFile,F_OK)==0,sideDriverLeft());
+        plog("oe hook: camera screen closed, back to CarPlay / Android Auto",c.backToPhone?1:0);
+        if(!c.callStock)return;
+        // iDrive's own close first, then our page: replacing it left iDrive counting the screen as open
+        if(g_oeOrigActivateMacroApp)
+            ((void(*)(void*,int,bool))g_oeOrigActivateMacroApp)(self,macroApp,open);
+        if(c.cameraOff)unlink(kCameraFile);
+        // the parking screen still up: its camera may run, our page would end "parking on"; its close brings us back
+        if(g_pdcActive){if(c.backToPhone)g_oeMacroSavedHold=1;return;}
+        g_oeMacroSavedHold=0;
+        if(c.backToPhone)oeSwitchToHold();
+        return;
+    }
     if(open){
+        if(sideview::isCameraApp(macroApp)){
+            if(!g_side.app){unlink(kLeave);g_driverLeftMs_side=0;}
+            // opened from our page, or over the parking screen that had come up over it
+            sideview::open(g_side,macroApp,curApp,entry.holdFocused()||(g_pdcActive&&g_oeMacroSavedHold),now_ms());
+            touch(kCameraFile);   // before iDrive's own call: the picture goes ahead of the camera's stream
+            touch(kHidden);
+        }
         if(!inMacro){
-            g_oeMacroSavedHold=entry.holdFocused()?1:0;
+            g_oeMacroSavedHold=(entry.holdFocused()||sideview::owns(g_side,curApp,sideDriverLeft()))?1:0;
             char msg[160];
             snprintf(msg,sizeof msg,"oe hook: activateMacroApplication(app=%d, open=1) curApp=%d holdFocused=%d",
                      macroApp,curApp,g_oeMacroSavedHold);
@@ -2612,6 +2659,23 @@ static void oeHookActivateMacroApplication(void* self,int macroApp,bool open){
     }
     if(g_oeOrigActivateMacroApp)
         ((void(*)(void*,int,bool))g_oeOrigActivateMacroApp)(self,macroApp,open);
+}
+
+static void oeSwitchToHold(){
+    pthread_mutex_lock(&g_oeMu);
+    oeEnsureDeferredLocked();
+    const unsigned long holdId=g_oeHoldHmiId;
+    const unsigned long svcObj=g_oeSvcObj;
+    const long ctxOff=g_oeSvcCtxOff;
+    pthread_mutex_unlock(&g_oeMu);
+    if(!holdId||!svcObj||ctxOff<0)return;
+    const unsigned long ctx=svcObj+(unsigned long)ctxOff;
+    const unsigned long ctxVt=*(unsigned int*)ctx;
+    void* const sm=((void*(*)(unsigned long,int))(*(unsigned int*)(ctxVt+16)))(ctx,10);
+    if(!sm)return;
+    const unsigned long smVt=*(unsigned int*)sm;
+    ((void(*)(void*,unsigned long))(*(unsigned int*)(smVt+52)))(sm,holdId);
+    plog("oe hook: camera close -> switched to hold HmiId",(int)holdId);
 }
 
 static void oeHookRequestBestState(void* self,unsigned /*userParam*/,int requestFocus,int forceStateChange){
@@ -2783,6 +2847,7 @@ static void oeHookAppMgrLocked(const OeMap* maps,int nmaps){
     }
     g_oeOrigGetActiveApp=g_oeAppMgrVtNew[2+3];
     g_oeOrigActivateMacroApp=g_oeAppMgrVtNew[2+6];
+    g_oeAppMgrVtNew[2+3]=(unsigned long)&oeHookGetActiveApp;
     g_oeAppMgrVtNew[2+6]=(unsigned long)&oeHookActivateMacroApplication;
     g_oeAppMgrObj=mgrObj;
     g_oeAppMgrVtOrig=g_oeAppMgrVt;
@@ -3151,6 +3216,7 @@ void destroy(bmw::IPluginApp* p) {
     g_stopping=1;
     entry.stopping=true;
     oeRestoreVtables();
+    unlink(kCameraFile);g_side.reset();
     touch(kHidden);
     touch(kHmiDown);
     g_cds.unsubscribe();

@@ -80,6 +80,7 @@
 #include "nbt_panel_font.h"
 #include "nbt_boot_picture.h"
 #include "nbt_picture_stale.h"
+#include "side_view_gate.h"
 
 #define RT_DIR "/var/opt/hmi/data/rw/NbtAndroidAutoRT"
 #define HIDDEN_FILE "/fs/ram3/nbt-aa-hidden"
@@ -89,6 +90,7 @@
 #define PDC_FILE "/fs/ram3/nbt-aa-pdc"
 #define GEAR_REVERSE 2
 #define PDC_ON 1
+#define CAMERA_FILE "/fs/ram3/nbt-aa-camera"   /* side cameras / night vision (plugin) */
 #define LAYER_VIDEO 1052
 #define STREAM_ID (-28)   /* -> layer 1024, EARLYVIDEO */
 
@@ -127,7 +129,9 @@ typedef void (*wal_viewport_fn)(void*, unsigned long, unsigned long, unsigned lo
 typedef void (*wal_unview_fn)(void*, unsigned long);
 
 enum { NV_INIT = 0, NV_OPEN = 2, NV_CLOSE = 3, NV_CONFIGURE = 4, NV_FRAME = 5, NV_DECODE = 6, NV_SOURCE = 12,
-       NV_DEST = 13, NV_BUFFER = 14, NV_BUFFER_DESTROY = 15, NV_RENDER = 16, NV_STREAM = 17, NV_STREAM_DESTROY = 20 };
+       NV_DEST = 13, NV_BUFFER = 14, NV_BUFFER_DESTROY = 15, NV_RENDER = 16, NV_STREAM = 17, NV_STREAM_FLUSH = 18,
+       NV_STREAM_DESTROY = 20 };
+enum { CVIDEO_CAPTURE_AT = 0x5c };   /* CVideo: the capture object, only a camera stream has one */
 enum { FORMAT_NV12 = 1, PICTURE_FRAME = 3, BUFFERS = 3, SURFACES = 4 };
 /* hardware decoding: CConfVideo decoder type 3 = H.264 (NVVADecoderCreate with 16 reference frames), the library's
  * most surfaces (1-20); our handles 1..HW_HANDLES stand for them in FFmpeg's VDPAU frames */
@@ -370,6 +374,7 @@ static int car_stream_with(int w, int h, uint32_t decoder, uint32_t surfaces, co
         say("video: VideoOpen failed 0x%08x", r);
         return -1;
     }
+    *(void**)((uint8_t*)g_car.stream + CVIDEO_CAPTURE_AT) = 0;
     const struct conf_video conf = {(uint32_t)w, (uint32_t)h, 1.0f, (float)g_opt.fps, 0, decoder, 0, 0, 0, 50000000u, 0,
                                     surfaces, STREAM_ID};
     r = ((nv_configure_fn)nv_method(nv, NV_CONFIGURE))(nv, g_car.stream, &conf);
@@ -440,7 +445,7 @@ static void car_release(int streamed)
     void* nv = g_car.nv;
     int r1 = 0, r2 = 0, r3 = 0;
     if (streamed)
-        r1 = ((nv_handle_fn)nv_method(nv, NV_STREAM_DESTROY))(nv, g_car.stream);
+        ((nv_handle_fn)nv_method(nv, NV_STREAM_FLUSH))(nv, g_car.stream);
     for (int i = 0; i < BUFFERS; ++i)
         if (g_car.buffers[i]) {
             const int r = ((nv_handle_fn)nv_method(nv, NV_BUFFER_DESTROY))(nv, g_car.buffers[i]);
@@ -448,6 +453,8 @@ static void car_release(int streamed)
                 r2 = r;
             g_car.buffers[i] = 0;
         }
+    if (streamed)
+        r1 = ((nv_handle_fn)nv_method(nv, NV_STREAM_DESTROY))(nv, g_car.stream);
     if (g_car.stream)
         r3 = ((nv_handle_fn)nv_method(nv, NV_CLOSE))(nv, g_car.stream);
     g_car.stream = 0;
@@ -2454,23 +2461,24 @@ static int car_value(const char* path)
 /* 2: reverse just engaged (for 1 s), 1: parking assistant on, 0: neither.
  * Our picture has to stop at once: the window server needs about 0.25 s of silence from our stream before the
  * camera's stream starts, otherwise it asserts when the camera closes and the head unit resets (DECODER.md). */
+static int g_cam_gear = -1, g_cam_pdc = -1, g_cam_side;
 static int camera_coming(long long now)
 {
     static long long read_at, reverse_until;
-    static int gear = -1, pdc = -1;
     if (now >= read_at) {
         read_at = now + 20;
         /* the plugin empties the file before writing: no number keeps the last value */
         const int g = car_value(GEAR_FILE), p = car_value(PDC_FILE);
         if (g >= 0) {
-            if (g == GEAR_REVERSE && gear != GEAR_REVERSE)
+            if (g == GEAR_REVERSE && g_cam_gear != GEAR_REVERSE)
                 reverse_until = now + 1000;
-            gear = g;
+            g_cam_gear = g;
         }
         if (p >= 0)
-            pdc = p;
+            g_cam_pdc = p;
+        g_cam_side = access(CAMERA_FILE, F_OK) == 0;
     }
-    return now < reverse_until ? 2 : pdc == PDC_ON;
+    return now < reverse_until || g_cam_side ? 2 : g_cam_pdc == PDC_ON;
 }
 
 static void window_policy_locked(void);
@@ -2510,7 +2518,7 @@ static void window_policy_locked(void)
     }
     if (show != g_win.shown)
         say("window: %s%s", show ? "shown" : "hidden",
-            show || !camera ? "" : camera == 2 ? " at once (reverse)" : " at once (parking assistant)");
+            show || !camera ? "" : camera == 2 ? " at once (reverse / side camera)" : " at once (parking assistant)");
     if (!g_notice_started)
         window_set(show);
     else {
@@ -2850,8 +2858,72 @@ static void to_nv12(const AVFrame* f, struct picture* p)
 
 static void picture_out(const AVFrame* f);
 
+/* ---- side cameras: the stream handed back to the window server (side_view_gate.h) ---- */
+
+enum { AU_SIZE = 1 << 20 };
+static struct sv_gate g_sv;
+static uint8_t g_sps[512], g_pps[512];   /* sent once per session; needed again after a hand-back */
+static size_t g_sps_len, g_pps_len;
+
+static void side_hand_back(const char* why)
+{
+    const int ui = ui_lock();
+    display_pause();
+    for (int i = 0; i < 3; ++i) {
+        if (g_box.pic[i].hw)
+            av_frame_unref(g_box.pic[i].hw);
+        g_box.pic[i].surface = 0;
+        free(g_box.pic[i].y);
+        free(g_box.pic[i].uv);
+        g_box.pic[i].y = g_box.pic[i].uv = 0;
+    }
+    memset(g_hw.surf, 0, sizeof(g_hw.surf));
+    memset(g_hw.table, 0, sizeof(g_hw.table));
+    g_hw.in_a_row = 0;
+    panel_reset_for_reconfigure();
+    window_set(0);
+    car_release(1);
+    g_hw.active = 0;
+    g_win.shown = 0;
+    g_win.last_picture = 0;
+    display_resume();
+    ui_unlock(ui);
+    decoder_reset();
+    say("camera: stream handed back (%s), the phone's pictures dropped", why);
+}
+
+static void side_inputs(struct sv_in* in)
+{
+    const long long now = now_ms();
+    const int camera = camera_coming(now);
+    in->now = now;
+    in->side = g_cam_side;
+    in->page = access(HIDDEN_FILE, F_OK) != 0;
+    in->camera_live = g_cam_gear == GEAR_REVERSE || g_cam_pdc == PDC_ON;
+    in->reverse = g_cam_gear == GEAR_REVERSE || (camera == 2 && !g_cam_side);
+    in->stream = g_car.ready;
+    in->pinned = g_notice_started;
+}
+
+static void side_policy(void)
+{
+    struct sv_in in;
+    side_inputs(&in);
+    if (sv_step(&g_sv, &in) == SV_DROP)
+        side_hand_back("side camera on");
+}
+
 static void decode(uint8_t* data, size_t size)
 {
+    if (!sv_accept(&g_sv, now_ms(), sv_has_idr(data, size)))
+        return;
+    /* a new parser after a hand-back: the kept SPS and PPS in front (data is g_au, AU_SIZE large) */
+    if (!g_dec && g_sps_len && g_pps_len && size + g_sps_len + g_pps_len <= AU_SIZE) {
+        memmove(data + g_sps_len + g_pps_len, data, size);
+        memcpy(data, g_sps, g_sps_len);
+        memcpy(data + g_sps_len, g_pps, g_pps_len);
+        size += g_sps_len + g_pps_len;
+    }
     if (!g_dec && decoder_open() < 0) {
         say("decoder: FFmpeg H.264 not available");
         g_quit = 1;
@@ -2947,7 +3019,7 @@ static void picture_out(const AVFrame* f)
 
 /* ---- Annex B -> access units ---- */
 
-enum { INPUT_SIZE = 1 << 20, AU_SIZE = 1 << 20 };
+enum { INPUT_SIZE = 1 << 20 };
 static uint8_t g_input[INPUT_SIZE];
 static uint8_t g_au[AU_SIZE + AV_INPUT_BUFFER_PADDING_SIZE];
 static size_t g_au_len;
@@ -2963,6 +3035,13 @@ static void nal_unit(const uint8_t* nal, size_t len)
     const int type = nal[head] & 0x1f;
     if (type == 12)
         return;   /* filler */
+    if (type == 7 && len <= sizeof(g_sps)) {
+        memcpy(g_sps, nal, len);
+        g_sps_len = len;
+    } else if (type == 8 && len <= sizeof(g_pps)) {
+        memcpy(g_pps, nal, len);
+        g_pps_len = len;
+    }
     const int slice = type == 1 || type == 5;
     if (g_au_slices && ((type >= 6 && type <= 9) || (type >= 14 && type <= 18) ||
                         (slice && len > head + 1 && (nal[head + 1] & 0x80)))) {
@@ -2990,6 +3069,7 @@ static int read_session(int fd)
     g_au_slices = 0;
     while (!g_quit) {
         if (!g_opt.bench) {
+            side_policy();
             window_policy();
             fd_set in;
             FD_ZERO(&in);
@@ -3189,6 +3269,13 @@ static int run(void)
             window_set(0);
         ui_unlock(ui);
         decoder_reset();
+        g_sps_len = g_pps_len = 0;   /* the next phone sends its own */
+        {
+            struct sv_in in;
+            side_inputs(&in);
+            if (sv_session_end(&g_sv, &in))
+                side_hand_back("session ended");
+        }
     }
     say("stopping: window hidden, stream closed");
     car_close();
